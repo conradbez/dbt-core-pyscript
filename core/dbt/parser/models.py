@@ -25,7 +25,10 @@ from dbt.parser.search import FileBlock
 from dbt_common.contracts.config.base import merge_config_dicts
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.exceptions.macros import UndefinedMacroError
-from dbt_extractor import ExtractionError, py_extract_from_source  # type: ignore
+try:
+    from dbt_extractor import ExtractionError, py_extract_from_source  # type: ignore
+except ImportError:
+    from dbt.clients._extractor_fallback import ExtractionError, py_extract_from_source  # type: ignore
 
 dbt_function_key_words = set(["ref", "source", "config", "get"])
 dbt_function_full_names = set(["dbt.ref", "dbt.source", "dbt.config", "dbt.config.get"])

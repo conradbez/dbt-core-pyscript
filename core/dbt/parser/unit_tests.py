@@ -37,7 +37,10 @@ from dbt.parser.schemas import (
 from dbt.utils import get_pseudo_test_path
 from dbt_common.events.functions import fire_event
 from dbt_common.events.types import SystemStdErr
-from dbt_extractor import ExtractionError, py_extract_from_source  # type: ignore
+try:
+    from dbt_extractor import ExtractionError, py_extract_from_source  # type: ignore
+except ImportError:
+    from dbt.clients._extractor_fallback import ExtractionError, py_extract_from_source  # type: ignore
 
 
 class UnitTestManifestLoader:

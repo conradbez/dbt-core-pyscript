@@ -25,6 +25,5 @@ known_first_party = [
     "dbt",
     "dbt_adapters",
     "dbt_common",
-    "dbt_extractor",
     "dbt_semantic_interfaces",
 ]

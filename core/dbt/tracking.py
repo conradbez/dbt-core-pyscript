@@ -9,10 +9,6 @@ from typing import Optional
 import pytz
 import requests
 from packaging.version import Version
-from snowplow_tracker import Emitter, SelfDescribingJson, Subject, Tracker
-from snowplow_tracker import __version__ as snowplow_version  # type: ignore
-from snowplow_tracker import logger as sp_logger
-from snowplow_tracker.events import StructuredEvent
 
 from dbt import version as dbt_version
 from dbt.adapters.exceptions import FailedToConnectError
@@ -30,7 +26,15 @@ from dbt_common.events.base_types import EventMsg
 from dbt_common.events.functions import fire_event, get_invocation_id, msg_to_dict
 from dbt_common.exceptions import NotImplementedError
 
-sp_logger.setLevel(100)
+try:
+    from snowplow_tracker import Emitter, SelfDescribingJson, Subject, Tracker
+    from snowplow_tracker import __version__ as snowplow_version  # type: ignore
+    from snowplow_tracker import logger as sp_logger
+    from snowplow_tracker.events import StructuredEvent
+
+    HAS_SNOWPLOW = True
+except ImportError:
+    HAS_SNOWPLOW = False
 
 COLLECTOR_URL = "fishtownanalytics.sinter-collect.com"
 COLLECTOR_PROTOCOL = "https"
@@ -54,73 +58,79 @@ RUN_MODEL_SPEC = "iglu:com.dbt/run_model/jsonschema/1-1-0"
 PLUGIN_GET_NODES = "iglu:com.dbt/plugin_get_nodes/jsonschema/1-0-0"
 ARTIFACT_UPLOAD = "iglu:com.dbt/artifact_upload/jsonschema/1-0-0"
 
-SNOWPLOW_TRACKER_VERSION = Version(snowplow_version)
+if HAS_SNOWPLOW:
+    sp_logger.setLevel(100)
 
-# workaround in case real snowplow tracker is in the env
-# the argument was renamed in https://github.com/snowplow/snowplow-python-tracker/commit/39fd50a3aff98a5efdd5c5c7fb5518fe4761305b
-INIT_KW_ARGS = (
-    {"buffer_size": 30} if SNOWPLOW_TRACKER_VERSION < Version("0.13.0") else {"batch_size": 30}
-)
+    SNOWPLOW_TRACKER_VERSION = Version(snowplow_version)
 
+    # workaround in case real snowplow tracker is in the env
+    # the argument was renamed in https://github.com/snowplow/snowplow-python-tracker/commit/39fd50a3aff98a5efdd5c5c7fb5518fe4761305b
+    INIT_KW_ARGS = (
+        {"buffer_size": 30}
+        if SNOWPLOW_TRACKER_VERSION < Version("0.13.0")
+        else {"batch_size": 30}
+    )
 
-class TimeoutEmitter(Emitter):
-    def __init__(self) -> None:
-        super().__init__(
-            COLLECTOR_URL,
-            protocol=COLLECTOR_PROTOCOL,
-            on_failure=self.handle_failure,
-            method="post",
-            # don't set this.
-            byte_limit=None,
-            **INIT_KW_ARGS,
-        )
+    class TimeoutEmitter(Emitter):
+        def __init__(self) -> None:
+            super().__init__(
+                COLLECTOR_URL,
+                protocol=COLLECTOR_PROTOCOL,
+                on_failure=self.handle_failure,
+                method="post",
+                # don't set this.
+                byte_limit=None,
+                **INIT_KW_ARGS,
+            )
 
-    @staticmethod
-    def handle_failure(num_ok, unsent):
-        # num_ok will always be 0, unsent will always be 1 entry long, because
-        # the buffer is length 1, so not much to talk about
-        fire_event(DisableTracking())
-        disable_tracking()
+        @staticmethod
+        def handle_failure(num_ok, unsent):
+            # num_ok will always be 0, unsent will always be 1 entry long, because
+            # the buffer is length 1, so not much to talk about
+            fire_event(DisableTracking())
+            disable_tracking()
 
-    def _log_request(self, request, payload):
-        sp_logger.info(f"Sending {request} request to {self.endpoint}...")
-        sp_logger.debug(f"Payload: {payload}")
+        def _log_request(self, request, payload):
+            sp_logger.info(f"Sending {request} request to {self.endpoint}...")
+            sp_logger.debug(f"Payload: {payload}")
 
-    def _log_result(self, request, status_code):
-        msg = f"{request} request finished with status code: {status_code}"
-        if self.is_good_status_code(status_code):
-            sp_logger.info(msg)
-        else:
-            sp_logger.warning(msg)
+        def _log_result(self, request, status_code):
+            msg = f"{request} request finished with status code: {status_code}"
+            if self.is_good_status_code(status_code):
+                sp_logger.info(msg)
+            else:
+                sp_logger.warning(msg)
 
-    def http_post(self, payload):
-        self._log_request("POST", payload)
+        def http_post(self, payload):
+            self._log_request("POST", payload)
 
-        r = requests.post(
-            self.endpoint,
-            data=payload,
-            headers={"content-type": "application/json; charset=utf-8"},
-            timeout=5.0,
-        )
+            r = requests.post(
+                self.endpoint,
+                data=payload,
+                headers={"content-type": "application/json; charset=utf-8"},
+                timeout=5.0,
+            )
 
-        self._log_result("GET", r.status_code)
-        return r
+            self._log_result("GET", r.status_code)
+            return r
 
-    def http_get(self, payload):
-        self._log_request("GET", payload)
+        def http_get(self, payload):
+            self._log_request("GET", payload)
 
-        r = requests.get(self.endpoint, params=payload, timeout=5.0)
+            r = requests.get(self.endpoint, params=payload, timeout=5.0)
 
-        self._log_result("GET", r.status_code)
-        return r
+            self._log_result("GET", r.status_code)
+            return r
 
-
-emitter = TimeoutEmitter()
-tracker = Tracker(
-    emitters=emitter,
-    namespace="cf",
-    app_id="dbt",
-)
+    emitter = TimeoutEmitter()
+    tracker = Tracker(
+        emitters=emitter,
+        namespace="cf",
+        app_id="dbt",
+    )
+else:
+    emitter = None
+    tracker = None
 
 
 class User:
@@ -145,15 +155,17 @@ class User:
         cookie = self.get_cookie()
         self.id = cookie.get("id")
 
-        subject = Subject()
-        subject.set_user_id(self.id)
-        tracker.set_subject(subject)
+        if HAS_SNOWPLOW and tracker is not None:
+            subject = Subject()
+            subject.set_user_id(self.id)
+            tracker.set_subject(subject)
 
     def disable_tracking(self):
         self.do_not_track = True
         self.id = None
         self.cookie_dir = None
-        tracker.set_subject(None)
+        if HAS_SNOWPLOW and tracker is not None:
+            tracker.set_subject(None)
 
     def set_cookie(self):
         # If the user points dbt to a profile directory which exists AND
@@ -193,6 +205,8 @@ active_user: Optional[User] = None
 
 
 def get_platform_context():
+    if not HAS_SNOWPLOW:
+        return None
     data = {
         "platform": platform.platform(),
         "python": platform.python_version(),
@@ -203,6 +217,8 @@ def get_platform_context():
 
 
 def get_dbt_env_context():
+    if not HAS_SNOWPLOW:
+        return None
     default = "manual"
 
     dbt_invocation_env = os.getenv(DBT_INVOCATION_ENV, default)
@@ -217,6 +233,8 @@ def get_dbt_env_context():
 
 
 def track(user, *args, **kwargs):
+    if not HAS_SNOWPLOW:
+        return
     if user.do_not_track:
         return
 
@@ -228,6 +246,8 @@ def track(user, *args, **kwargs):
 
 
 def track_project_id(options):
+    if not HAS_SNOWPLOW:
+        return
     assert active_user is not None, "Cannot track project_id when active user is None"
     context = [SelfDescribingJson(PROJECT_ID_SPEC, options)]
 
@@ -241,6 +261,8 @@ def track_project_id(options):
 
 
 def track_adapter_info(options):
+    if not HAS_SNOWPLOW:
+        return
     assert active_user is not None, "Cannot track adapter_info when active user is None"
     context = [SelfDescribingJson(ADAPTER_INFO_SPEC, options)]
 
@@ -254,6 +276,8 @@ def track_adapter_info(options):
 
 
 def track_invocation_start(invocation_context):
+    if not HAS_SNOWPLOW:
+        return
     data = {"progress": "start", "result_type": None, "result": None}
     data.update(invocation_context)
     context = [
@@ -266,6 +290,8 @@ def track_invocation_start(invocation_context):
 
 
 def track_project_load(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(LOAD_ALL_TIMING_SPEC, options)]
     assert active_user is not None, "Cannot track project loading time when active user is None"
 
@@ -279,6 +305,8 @@ def track_project_load(options):
 
 
 def track_resource_counts(resource_counts):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(RESOURCE_COUNTS, resource_counts)]
     assert active_user is not None, "Cannot track resource counts when active user is None"
 
@@ -292,6 +320,8 @@ def track_resource_counts(resource_counts):
 
 
 def track_model_run(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(RUN_MODEL_SPEC, options)]
     assert active_user is not None, "Cannot track model runs when active user is None"
 
@@ -301,6 +331,8 @@ def track_model_run(options):
 
 
 def track_rpc_request(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(RPC_REQUEST_SPEC, options)]
     assert active_user is not None, "Cannot track rpc requests when active user is None"
 
@@ -331,6 +363,8 @@ def get_base_invocation_context():
 
 
 def track_package_install(command_name: str, project_hashed_name: Optional[str], options):
+    if not HAS_SNOWPLOW:
+        return
     assert active_user is not None, "Cannot track package installs when active user is None"
 
     invocation_data = get_base_invocation_context()
@@ -353,6 +387,8 @@ def track_package_install(command_name: str, project_hashed_name: Optional[str],
 
 
 def track_deprecation_warn(options):
+    if not HAS_SNOWPLOW:
+        return
 
     assert active_user is not None, "Cannot track deprecation warnings when active user is None"
 
@@ -369,6 +405,8 @@ def track_deprecation_warn(options):
 
 
 def track_behavior_change_warn(msg: EventMsg) -> None:
+    if not HAS_SNOWPLOW:
+        return
     if msg.info.name != "BehaviorChangeEvent" or active_user is None:
         return
 
@@ -383,6 +421,8 @@ def track_behavior_change_warn(msg: EventMsg) -> None:
 
 
 def track_invocation_end(invocation_context, result_type=None):
+    if not HAS_SNOWPLOW:
+        return
     data = {"progress": "end", "result_type": result_type, "result": None}
     data.update(invocation_context)
     context = [
@@ -397,6 +437,8 @@ def track_invocation_end(invocation_context, result_type=None):
 
 
 def track_invalid_invocation(args=None, result_type=None):
+    if not HAS_SNOWPLOW:
+        return
     assert active_user is not None, "Cannot track invalid invocations when active user is None"
     invocation_context = get_base_invocation_context()
     invocation_context.update({"command": args.which})
@@ -411,6 +453,8 @@ def track_invalid_invocation(args=None, result_type=None):
 
 
 def track_experimental_parser_sample(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(EXPERIMENTAL_PARSER, options)]
     assert (
         active_user is not None
@@ -426,6 +470,8 @@ def track_experimental_parser_sample(options):
 
 
 def track_partial_parser(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(PARTIAL_PARSER, options)]
     assert active_user is not None, "Cannot track partial parser info when active user is None"
 
@@ -439,6 +485,8 @@ def track_partial_parser(options):
 
 
 def track_plugin_get_nodes(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(PLUGIN_GET_NODES, options)]
     assert active_user is not None, "Cannot track plugin node info when active user is None"
 
@@ -452,6 +500,8 @@ def track_plugin_get_nodes(options):
 
 
 def track_runnable_timing(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(RUNNABLE_TIMING, options)]
     assert active_user is not None, "Cannot track runnable info when active user is None"
     track(
@@ -464,6 +514,8 @@ def track_runnable_timing(options):
 
 
 def track_artifact_upload(options):
+    if not HAS_SNOWPLOW:
+        return
     context = [SelfDescribingJson(ARTIFACT_UPLOAD, options)]
     assert active_user is not None, "Cannot track artifact upload when active user is None"
 
@@ -477,6 +529,8 @@ def track_artifact_upload(options):
 
 
 def flush():
+    if not HAS_SNOWPLOW or tracker is None:
+        return
     fire_event(FlushEvents())
     try:
         tracker.flush()
